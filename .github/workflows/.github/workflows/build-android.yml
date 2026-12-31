@@ -1,0 +1,87 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          test -d "$SDK"
+
+          if [ ! -x "$SDK/build-tools/34.0.0/apksigner" ] || [ ! -d "$SDK/platforms/android-34" ] || [ ! -x "$SDK/platform-tools/adb" ]; then
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "platform-tools" "build-tools;34.0.0" "platforms;android-34"
+          fi
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+
+      - name: Download Godot and Android templates
+        run: |
+          BASE="https://github.com/godotengine/godot-builds/releases/download/4.4.1-stable"
+
+          curl -fL --retry 3 "$BASE/Godot_v4.4.1-stable_linux.x86_64.zip" -o "$RUNNER_TEMP/godot.zip"
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot"
+          mkdir -p "$RUNNER_TEMP/godot-bin"
+          install -m 755 "$RUNNER_TEMP/godot/Godot_v4.4.1-stable_linux.x86_64" "$RUNNER_TEMP/godot-bin/godot"
+          echo "$RUNNER_TEMP/godot-bin" >> "$GITHUB_PATH"
+
+          curl -fL --retry 3 "$BASE/Godot_v4.4.1-stable_export_templates.tpz" -o "$RUNNER_TEMP/templates.tpz"
+          TEMPLATES="${XDG_DATA_HOME:-$HOME/.local/share}/godot/export_templates/4.4.1.stable"
+          mkdir -p "$TEMPLATES"
+          unzip -q -j "$RUNNER_TEMP/templates.tpz" '*android_debug.apk' '*android_release.apk' -d "$TEMPLATES"
+          test -s "$TEMPLATES/android_debug.apk"
+
+      - name: Set up Godot and debug signing
+        run: |
+          keytool -genkeypair -noprompt -keystore "$RUNNER_TEMP/debug.keystore" -storetype JKS -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+
+          SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/godot"
+          mkdir -p "$SETTINGS"
+
+          cat > "$SETTINGS/editor_settings-4.4.tres" <<GODOT
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/debug_keystore = "$RUNNER_TEMP/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          GODOT
+
+      - name: Import project
+        run: godot --headless --path . --editor --import --quit
+
+      - name: Export and verify APK
+        run: |
+          mkdir -p build
+          godot --headless --path . --export-debug "Android" "$GITHUB_WORKSPACE/build/DesertCommand.apk"
+          test -s build/DesertCommand.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify build/DesertCommand.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DesertCommand-APK
+          path: build/DesertCommand.apk
+          if-no-files-found: error
+          retention-days: 14
